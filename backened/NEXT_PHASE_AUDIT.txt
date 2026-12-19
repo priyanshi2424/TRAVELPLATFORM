@@ -1,0 +1,607 @@
+TRAVELPLATFORM - FINAL PHASE 6 / PHASE 7 AUDIT
+
+========== src/services/host/getMyAccommodationById.service.js ==========
+
+import mongoose from "mongoose";
+
+import Accommodation from "../../models/accommodation.model.js";
+import AppError from "../../utils/AppError.js";
+
+const getMyAccommodationById = async (accommodationId, hostId) => {
+    if (!mongoose.isValidObjectId(accommodationId)) {
+        throw new AppError("Invalid accommodation ID.", 400);
+    }
+
+    const accommodation = await Accommodation.findOne({
+        _id: accommodationId,
+        host: hostId
+    })
+        .populate("destination", "name slug country city")
+        .lean();
+
+    if (!accommodation) {
+        throw new AppError("Accommodation not found.", 404);
+    }
+
+    return accommodation;
+};
+
+export default getMyAccommodationById;
+
+
+========== src/middlewares/upload.middleware.js ==========
+
+
+import multer from "multer";
+import AppError from "../utils/AppError.js";
+
+const allowedMimeTypes = [
+    "image/jpeg",
+    "image/png",
+    "image/webp"
+];
+
+const isValidImageBuffer = (buffer, mimetype) => {
+    if (!Buffer.isBuffer(buffer)) {
+        return false;
+    }
+
+    if (mimetype === "image/jpeg") {
+        return (
+            buffer.length >= 3 &&
+            buffer[0] === 0xFF &&
+            buffer[1] === 0xD8 &&
+            buffer[2] === 0xFF
+        );
+    }
+
+    if (mimetype === "image/png") {
+        return (
+            buffer.length >= 8 &&
+            buffer.subarray(0, 8).equals(
+                Buffer.from([
+                    0x89, 0x50, 0x4E, 0x47,
+                    0x0D, 0x0A, 0x1A, 0x0A
+                ])
+            )
+        );
+    }
+
+    if (mimetype === "image/webp") {
+        return (
+            buffer.length >= 12 &&
+            buffer.toString("ascii", 0, 4) === "RIFF" &&
+            buffer.toString("ascii", 8, 12) === "WEBP"
+        );
+    }
+
+    return false;
+};
+
+const upload = multer({
+    storage: multer.memoryStorage(),
+
+    limits: {
+        fileSize: 5 * 1024 * 1024,
+        files: 5
+    },
+
+    fileFilter: (req, file, callback) => {
+        if (!allowedMimeTypes.includes(file.mimetype)) {
+            return callback(
+                new AppError(
+                    "Only JPEG, PNG and WebP images are allowed.",
+                    400
+                )
+            );
+        }
+
+        callback(null, true);
+    }
+});
+
+export const uploadAccommodationImages = (req, res, next) => {
+    upload.array("images", 5)(req, res, (error) => {
+        if (error) {
+            if (error instanceof multer.MulterError) {
+                if (error.code === "LIMIT_FILE_SIZE") {
+                    return next(
+                        new AppError(
+                            "Each image must be 5 MB or smaller.",
+                            400
+                        )
+                    );
+                }
+
+                if (error.code === "LIMIT_FILE_COUNT") {
+                    return next(
+                        new AppError(
+                            "You can upload a maximum of 5 images per request.",
+                            400
+                        )
+                    );
+                }
+
+                return next(
+                    new AppError("Image upload limit exceeded.", 400)
+                );
+            }
+
+            return next(error);
+        }
+
+        const files = req.files || [];
+
+        const invalidFile = files.some(
+            (file) => !isValidImageBuffer(
+                file.buffer,
+                file.mimetype
+            )
+        );
+
+        if (invalidFile) {
+            return next(
+                new AppError(
+                    "One or more files are not valid JPEG, PNG or WebP images.",
+                    400
+                )
+            );
+        }
+
+        return next();
+    });
+};
+
+
+
+========== src/config/cloudinary.js ==========
+
+import { v2 as cloudinary } from "cloudinary";
+
+cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET
+});
+
+export default cloudinary;
+
+
+========== src/config/db.js ==========
+import dns from "node:dns";
+
+dns.setServers(["8.8.8.8", "1.1.1.1"]);
+import mongoose from "mongoose";
+
+const connectDB = async () => {
+    try {
+        await mongoose.connect(process.env.MONGO_URI);
+
+        console.log("MongoDB connected successfully");
+    } catch (error) {
+        console.error("MongoDB connection failed:", error.message);
+        process.exit(1);
+    }
+};
+
+export default connectDB;
+
+========== src/app.js ==========
+
+import express from "express";
+import cookieParser from "cookie-parser";
+
+import userRouter from "./routes/user.routes.js";
+import authRouter from "./routes/auth.routes.js";
+import adminRouter from "./routes/admin.routes.js";
+import hostRouter from "./routes/host.routes.js";
+import destinationRouter from "./routes/destination.routes.js";
+
+import { errorHandler } from "./middlewares/errors.middleware.js";
+
+const app = express();
+
+// Global middleware
+app.use(express.json({ limit: "10kb" }));
+app.use(express.urlencoded({ extended: true, limit: "10kb" }));
+app.use(cookieParser());
+
+// Health check
+app.get("/api/health", (req, res) => {
+    return res.status(200).json({
+        success: true,
+        message: "Travel Platform API is running"
+    });
+});
+
+// API routes
+app.use("/api/auth", authRouter);
+app.use("/api/users", userRouter);
+app.use("/api/admin", adminRouter);
+app.use("/api/hosts", hostRouter);
+app.use("/api/destinations", destinationRouter);
+
+// Centralized error handler — must remain last
+app.use(errorHandler);
+
+export default app;
+
+
+========== src/routes/host.routes.js ==========
+
+import express from "express";
+
+import { authenticateUser } from "../middlewares/auth.middleware.js";
+import { authorizeRoles } from "../middlewares/role.middleware.js";
+import {
+    validate,
+    validateQuery
+} from "../middlewares/validate.middleware.js";
+
+import {
+    createAccommodationSchema,
+    updateAccommodationSchema,
+    myAccommodationsQuerySchema
+} from "../validators/accommodation.validator.js";
+
+import {
+    createAccommodationController
+} from "../controllers/host/accomodation/createAccommodation.controller.js";
+
+import {
+    getMyAccommodationsController
+} from "../controllers/host/accomodation/getMyAccommodations.controller.js";
+
+import {
+    getMyAccommodationByIdController
+} from "../controllers/host/accomodation/getMyAccommodationById.controller.js";
+
+import {
+    updateMyAccommodationController
+} from "../controllers/host/accomodation/updateMyAccommodation.controller.js";
+
+import {
+    submitAccommodationForReviewController
+} from "../controllers/host/accomodation/submitAccommodationForReview.controller.js";
+
+import {
+    archiveMyAccommodationController
+} from "../controllers/host/accomodation/archiveMyAccommodation.controller.js";
+
+import {
+    getUserByIdController
+} from "../controllers/user/account/getUserById.controller.js";
+import {
+    uploadAccommodationImages
+} from "../middlewares/upload.middleware.js";
+
+import {
+    uploadAccommodationImagesController
+} from "../controllers/host/accomodation/uploadAccommodationImages.controller.js";
+import {
+    setAccommodationCoverImageController
+} from "../controllers/host/accomodation/setAccommodationCoverImage.controller.js";
+import {
+    updateAccommodationImageCategoryController
+} from "../controllers/host/accomodation/updateAccommodationImageCategory.controller.js";
+import {
+    deleteAccommodationImageController
+} from "../controllers/host/accomodation/deleteAccommodationImage.controller.js";
+const router = express.Router();
+
+// Create accommodation
+router.post(
+    "/accommodations",
+    authenticateUser,
+    authorizeRoles("host"),
+    validate(createAccommodationSchema),
+    createAccommodationController
+);
+
+// Get accommodations belonging to the logged-in host
+router.get(
+    "/accommodations",
+    authenticateUser,
+    authorizeRoles("host"),
+    validateQuery(myAccommodationsQuerySchema),
+    getMyAccommodationsController
+);
+
+// Get one accommodation owned by the logged-in host
+router.get(
+    "/accommodations/:id",
+    authenticateUser,
+    authorizeRoles("host"),
+    getMyAccommodationByIdController
+);
+
+// Update an accommodation
+router.patch(
+    "/accommodations/:id",
+    authenticateUser,
+    authorizeRoles("host"),
+    validate(updateAccommodationSchema),
+    updateMyAccommodationController
+);
+// Upload accommodation images
+router.post(
+    "/accommodations/:id/images",
+    authenticateUser,
+    authorizeRoles("host"),
+    uploadAccommodationImages,
+    uploadAccommodationImagesController
+);
+
+// Submit accommodation for admin review
+router.patch(
+    "/accommodations/:id/submit",
+    authenticateUser,
+    authorizeRoles("host"),
+    submitAccommodationForReviewController
+);
+
+// Archive an accommodation
+router.patch(
+    "/accommodations/:id/archive",
+    authenticateUser,
+    authorizeRoles("host"),
+    archiveMyAccommodationController
+);
+// Change accommodation cover image
+router.patch(
+    "/accommodations/:id/images/:imageId/cover",
+    authenticateUser,
+    authorizeRoles("host"),
+    setAccommodationCoverImageController
+);
+// Update accommodation image category
+router.patch(
+    "/accommodations/:id/images/:imageId/category",
+    authenticateUser,
+    authorizeRoles("host"),
+    updateAccommodationImageCategoryController
+);// Delete an accommodation image
+router.delete(
+    "/accommodations/:id/images/:imageId",
+    authenticateUser,
+    authorizeRoles("host"),
+    deleteAccommodationImageController
+);
+// Public host profile — keep this route last
+router.get("/:id", getUserByIdController);
+
+export default router;
+
+
+========== src/routes/admin.routes.js ==========
+
+import express from "express";
+
+import { authenticateUser } from "../middlewares/auth.middleware.js";
+import { authorizeRoles } from "../middlewares/role.middleware.js";
+import {
+    validate,
+    validateQuery
+} from "../middlewares/validate.middleware.js";
+
+// Host application controllers
+import {
+    getPendingApplicationsController
+} from "../controllers/admin/hostApplication/getPendingApplications.controller.js";
+
+import {
+    approveHostApplicationController
+} from "../controllers/admin/hostApplication/approveHostApplication.controller.js";
+
+import {
+    rejectHostApplicationController
+} from "../controllers/admin/hostApplication/rejectHostApplication.controller.js";
+// Destination controllers
+import {
+    createDestinationController
+} from "../controllers/admin/destination/createDestination.controller.js";
+import {
+    updateDestinationStatusController
+} from "../controllers/admin/destination/updateDestinationStatus.controller.js";
+import {
+    updateDestinationController
+} from "../controllers/admin/destination/updateDestination.controller.js";
+import {
+    archiveDestinationController
+} from "../controllers/admin/destination/archiveDestination.controller.js";
+import {
+    restoreDestinationController
+} from "../controllers/admin/destination/restoreDestination.controller.js";
+import {
+    getDestinationsController
+} from "../controllers/admin/destination/getDestinations.controller.js";
+import {
+    getDestinationByIdController
+} from "../controllers/admin/destination/getDestinationById.controller.js";
+
+// Accommodation controllers
+import {
+    getPendingAccommodationsController
+} from "../controllers/admin/accomodation/getPendingAccommodations.controller.js";
+
+import {
+    approveAccommodationController
+} from "../controllers/admin/accomodation/approveAccommodation.controller.js";
+
+import {
+    rejectAccommodationController
+} from "../controllers/admin/accomodation/rejectAccommodation.controller.js";
+
+// Validators
+import {
+    rejectHostApplicationSchema,
+    pendingApplicationsQuerySchema,
+    adminDestinationsQuerySchema
+} from "../validators/admin.validator.js";
+
+import {
+    createDestinationSchema,
+    updateDestinationSchema,
+    updateDestinationStatusSchema
+} from "../validators/destination.validator.js";
+
+import {
+    pendingAccommodationsQuerySchema,
+    rejectAccommodationSchema
+} from "../validators/accommodation.validator.js";
+// Accommodation controllers
+
+
+
+
+
+
+const router = express.Router();
+
+// Authentication and authorization
+router.use(authenticateUser);
+router.use(authorizeRoles("admin"));
+
+// Host application routes
+router.get(
+    "/host-applications",
+    validateQuery(pendingApplicationsQuerySchema),
+    getPendingApplicationsController
+);
+
+router.patch(
+    "/host-applications/:applicationId/approve",
+    approveHostApplicationController
+);
+
+router.patch(
+    "/host-applications/:applicationId/reject",
+    validate(rejectHostApplicationSchema),
+    rejectHostApplicationController
+);
+
+
+// Destination routes
+router.get(
+    "/destinations",
+    validateQuery(adminDestinationsQuerySchema),
+    getDestinationsController
+);
+
+router.get(
+    "/destinations/:id",
+    getDestinationByIdController
+);
+
+router.post(
+    "/destinations",
+    validate(createDestinationSchema),
+    createDestinationController
+);
+
+router.patch(
+    "/destinations/:id",
+    validate(updateDestinationSchema),
+    updateDestinationController
+);
+
+router.patch(
+    "/destinations/:id/status",
+    validate(updateDestinationStatusSchema),
+    updateDestinationStatusController
+);
+
+router.patch(
+    "/destinations/:id/archive",
+    archiveDestinationController
+);
+
+router.patch(
+    "/destinations/:id/restore",
+    restoreDestinationController
+);
+
+// Accommodation moderation routes
+router.get(
+    "/accommodations/pending",
+    validateQuery(pendingAccommodationsQuerySchema),
+    getPendingAccommodationsController
+);
+
+router.patch(
+    "/accommodations/:accommodationId/approve",
+    approveAccommodationController
+);
+
+router.patch(
+    "/accommodations/:accommodationId/reject",
+    validate(rejectAccommodationSchema),
+    rejectAccommodationController
+);
+
+export default router;
+
+
+========== src/utils/AppError.js ==========
+
+class AppError extends Error {
+    constructor(message, statusCode) {
+        super(message);
+
+        this.statusCode = statusCode;
+        this.status = statusCode >= 500 ? "error" : "fail";
+        this.isOperational = true;
+
+        Error.captureStackTrace(this, this.constructor);
+    }
+}
+
+export default AppError;
+
+
+========== package.json ==========
+{
+  "name": "backened",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "bcrypt": "^6.0.0",
+    "cloudinary": "^2.11.0",
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.13.4",
+    "multer": "^2.5.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.14"
+  }
+}
+
+
+========== ROOM / INVENTORY FILES ==========
+
+========== ROOM / INVENTORY REFERENCES ==========
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\models\accommodation.model.js:25:                 "living_room",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\models\accommodation.model.js:26:                 "bedroom",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\models\accommodation.model.js:27:                 "bathroom",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\models\accommodation.model.js:206:                 "private_room",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\models\accommodation.model.js:207:                 "shared_room"
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\services\host\accomodation\updateAccommodationImageCategory.service.js:9:     "living_room",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\services\host\accomodation\updateAccommodationImageCategory.service.js:10:     "bedroom",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\services\host\accomodation\updateAccommodationImageCategory.service.js:11:     "bathroom",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\validators\accommodation.validator.js:22:         "living_room",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\validators\accommodation.validator.js:23:         "bedroom",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\validators\accommodation.validator.js:24:         "bathroom",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\validators\accommodation.validator.js:127:         "private_room",
+C:\Users\shrik\priyanshi.html\TravelPlatform\backened\src\validators\accommodation.validator.js:128:         "shared_room"
